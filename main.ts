@@ -2029,6 +2029,8 @@ function mulberry32r8(a) {
 
 function solveTail(p, st, cfg) {
   const { w: W, h: H } = p;
+  st.tailFeats = null;
+  st.tailCore = null; // round 11: best probed core, recorded for pass-2 replay
   const cap = st.cap;
   const sc = st.scratch;
   const cs = st.wscratch;
@@ -2110,16 +2112,28 @@ function solveTail(p, st, cfg) {
     }
     return 'ok';
   }
-  function runBP2(maxIters, deltaStop, lambda) {
+  function runBP2(maxIters, deltaStop, lambda, sched) {
     for (let i = 0; i < g.length; i++) {
       if (g[i] !== U) { mR[i] = mC[i] = g[i] === F ? 1 : 0; }
       else if (mR[i] === 0 || mR[i] === 1 || mC[i] === 0 || mC[i] === 1) { mR[i] = 0.5; mC[i] = 0.5; }
     }
     prevBelief.set(belief);
     for (let it = 0; it < maxIters; it++) {
-      let s = factorPass(true, lambda);
-      if (s !== 'ok') return s;
-      s = factorPass(false, lambda);
+      // Round 11 BP schedule diversity: default (sched undefined/'rows')
+      // is the historical sweep order (rows pass, then cols pass).
+      // 'cols' reverses the sweep; 'alt' alternates the leading pass
+      // per iteration. Schedules converge to different fixed points;
+      // decimation cores inherit the difference.
+      let s;
+      if (sched === 'cols' || (sched === 'alt' && it % 2 === 1)) {
+        s = factorPass(false, lambda);
+        if (s !== 'ok') return s;
+        s = factorPass(true, lambda);
+      } else {
+        s = factorPass(true, lambda);
+        if (s !== 'ok') return s;
+        s = factorPass(false, lambda);
+      }
       if (s !== 'ok') return s;
       let delta = 0;
       for (let i = 0; i < g.length; i++) {
@@ -2168,8 +2182,19 @@ function solveTail(p, st, cfg) {
 
   // Verbatim round-6/7 decimation (batch 220, banded shuffle band 48,
   // refresh 8) so frontier F1 is exactly the lane rounds 6-7 measured.
-  function decimL(lambda, bpIters) {
-    let bs = runBP2(bpIters, 0.015, lambda);
+  // Round 11: the frontier object may carry priorAmp (restart BP from a
+  // perturbed prior instead of the warm-started messages — a different
+  // fixed point, hence a different core) and sched (BP sweep order).
+  function decimL(F8) {
+    const lambda = F8.lambda, bpIters = F8.bpIters;
+    if (F8.priorAmp) {
+      for (let i = 0; i < g.length; i++) {
+        if (g[i] !== U) continue;
+        const v = 0.5 + (rng() - 0.5) * F8.priorAmp;
+        mR[i] = v; mC[i] = v;
+      }
+    }
+    let bs = runBP2(bpIters, 0.015, lambda, F8.sched);
     if (bs === 'cap') return { status: 'cap', unknowns: countU() };
     if (bs === 'contradiction') return { status: 'poisoned', unknowns: countU(), failCell: -1 };
     for (let cycle = 0; cycle < 600; cycle++) {
@@ -2217,7 +2242,7 @@ function solveTail(p, st, cfg) {
       }
       if (!countU()) return { status: 'solved', unknowns: 0 };
       if (!fixedThisBatch && !flippedInBatch) return { status: 'stall', unknowns: countU() };
-      bs = runBP2(8, 0.025, lambda);
+      bs = runBP2(8, 0.025, lambda, F8.sched);
       if (bs === 'cap') return { status: 'cap', unknowns: countU() };
       if (bs === 'contradiction') return { status: 'poisoned', unknowns: countU(), failCell: -1 };
     }
@@ -2322,6 +2347,28 @@ function solveTail(p, st, cfg) {
     return { n, max };
   }
 
+  // Round 11 replay mode (pass 2 only): instead of regenerating
+  // frontiers — which deterministically reproduces the SAME cores and
+  // burns the budget the DFS needs — replay the pass-1 best probed core
+  // and give one exact DFS the whole slice.
+  if (cfg.replayCore) {
+    const rc = cfg.replayCore;
+    const rr = replay(rc.core);
+    if (rr === 'solved' || !countU()) { if (verify(p, g)) return g; }
+    if (rr !== 'cap') {
+      runBP2(14, 0.02, rc.lambda);
+      const B = sliceEndHard - st.work;
+      if (B >= 30000) {
+        const U0r = countU();
+        const dfs = dfsDyn8(B, B);
+        log(`tail replay: coreN=${rc.core.length} lambda=${rc.lambda} budget=${B} dfs=${dfs.status} minU=${dfs.minU} work=${st.work}`);
+        st.tailFeats = [{ k: rc.k ?? -1, lambda: rc.lambda, genWork: 0, coreN: rc.core.length, U: U0r, nComp: 0, maxComp: 0, dfsStatus: dfs.status, dfsMinU: dfs.minU, dfsWork: B }];
+        if (dfs.status === 'solved') { if (verify(p, g)) return g; }
+      }
+    }
+    return null;
+  }
+
   const feats = [];
   const probed = []; // non-exhausted cores, candidates for the Phase-B DFS
   for (let k = 0; k < cfg.frontiers.length; k++) {
@@ -2331,7 +2378,7 @@ function solveTail(p, st, cfg) {
     fixLog = [];
     rng = mulberry32r8((seed ^ (F8.salt || 0)) >>> 0);
     const wGen = st.work;
-    const r = decimL(F8.lambda, F8.bpIters);
+    const r = decimL(F8);
     if (r.status === 'solved') { log(`tail F${k} lambda=${F8.lambda} iters=${F8.bpIters} salt=${F8.salt || 0} decim=solved work=${st.work}`); if (verify(p, g)) return g; }
     if (r.status === 'cap' || st.work >= sliceEndHard) { log(`tail F${k}: decim cap work=${st.work}`); break; }
     const core = fixLog.filter((e) => e.conf >= cfg.coreConf).map((e) => ({ cell: e.cell, val: e.val, conf: e.conf, flipped: e.flipped }));
@@ -2339,7 +2386,7 @@ function solveTail(p, st, cfg) {
     const rr = replay(core);
     if (rr === 'solved' || !countU()) { log(`tail F${k} lambda=${F8.lambda}: core replay solved work=${st.work}`); if (verify(p, g)) return g; continue; }
     if (rr === 'cap') break;
-    runBP2(14, 0.02, F8.lambda);
+    runBP2(14, 0.02, F8.lambda, F8.sched);
     const U0 = countU();
     const comp = components();
     const wDfs = st.work;
@@ -2364,6 +2411,12 @@ function solveTail(p, st, cfg) {
     // or is merely deep -> record it for Phase B and still try the next
     // fixed point while generation budget remains.
   }
+  // Round 11: record the best probed core for a possible pass-2 replay
+  // (record only; Phase B below re-sorts and uses probed as before).
+  if (probed.length) {
+    const bp = [...probed].sort((a, b) => a.minU - b.minU)[0];
+    st.tailCore = { core: bp.core, lambda: bp.lambda, minU: bp.minU, U: bp.U, k: bp.k };
+  }
   // Phase B: one full DFS on the best probed core (lowest probe minU),
   // unless every probed core stalled high (minU >= cfg.phaseBMinU) — that
   // profile is the walk's territory (case016: minU 295 and only the walk
@@ -2387,6 +2440,7 @@ function solveTail(p, st, cfg) {
       log(`tail: all cores stall high (best minU=${best.minU}) -> walk handoff, remaining=${sliceEndHard - st.work}`);
     }
   }
+  st.tailFeats = feats;
   log(`tail: done feats=${JSON.stringify(feats)} work=${st.work}`);
   return null;
 }
@@ -2437,10 +2491,155 @@ const BP8_CAPS = { phase1Cap: 200000, attBudgetCap: 45000, phase2Cap: 130000 };
 const G8_CUM_CEIL = 310000;
 
 
+// ---------------- Round 10: set-level second chance (Lane A) ----------------
+// The base pipeline's per-instance tier caps strand budget on failure
+// paths: on every measured big-tier failure the tail hands off to the
+// walk with only ~86-111k left under the tier cap (below the walk's
+// 150k gate), while ~200-310k of the set pool sits unspent. The second
+// pass redistributes that genuinely unspent pool to the FAILED
+// instances only, after every instance has its base output. Solved
+// instances are never re-run, so their outputs are byte-identical to
+// the base engine. The pass draws cap2 = min(poolLeft, SECOND_CAP) per
+// failure and decrements poolLeft by actual spend, so the set's total
+// work stays <= CFG.pool (680k) — the analytic worst case (and with it
+// the stress profile) is unchanged. Routing uses the base tail's own
+// probe record (st.tailFeats), measured in round 10:
+//  - DFS-class (a probed core that was never proven poisoned and whose
+//    probe floor is <= 250 — the profile whose Phase-B DFS was starved
+//    by the tail slice, e.g. big case026's F1: minU 181, residual 588,
+//    Phase B skipped for 11k of slice): re-run the tail with only the
+//    non-exhausted frontiers and a Phase-B-protecting frontier budget.
+//  - Walk-class (every core stalls >= 250 — the profile only the plain
+//    LNS walk has ever converted, e.g. bigx case016 at 222k isolated):
+//    the plain walk (front.mjs mode=walk recipe: walkCore OFF,
+//    probePerIter 260, maxIter 80, dfsSlice 120k — the in-pipeline
+//    walkCore variant dies at 50k on this class at every slice), then
+//    a late tail (lambda 0.65/140 frontier first — the one descending
+//    frontier the base tail never generates) with any remainder.
+// Every grid still leaves only via the engines' verify() gates.
+const SECOND_CAP = 400000;
+const WALK10 = {
+  bpIters: 130, lambdaSet: [0.7, 0.85, 0.6], batch: 220, refreshIters: 8,
+  maxIter: 80, dfsResidual: 320, dfsSlice: 120000, probePerIter: 260,
+  plateauLimit: 7, shuffle: true, seedSalt: 0, finalDFS: 60000,
+  finalDFSResidual: 700, ladder: false, repair: false, walkCore: false,
+  coreConf: 0.49,
+};
+function solveSecond(p, st, feats, tailCore) {
+  const tier = tierOf(p.w * p.h);
+  const big = tier.probeShare === 0;
+  const cap2 = st.cap;
+  const runWalk = (bpIters) => {
+    const rem = cap2 - st.work;
+    if (rem < 30000) return null;
+    return solveLNS(p, st, { ...WALK10, slice: rem, bpIters, log: st.log8 || (() => {}) });
+  };
+  // Round 10's late tail (walk-class finisher), shared by round 11 paths.
+  const lateTail = (extra) => {
+    if (cap2 - st.work < 55000) return null;
+    return solveTail(p, st, {
+      slice: cap2 - st.work,
+      frontiers: [{ lambda: 0.65, bpIters: 140, salt: 104729 }, ...TAIL8.frontiers, ...extra],
+      coreConf: 0.49, probeWork: 12000, dfsHard: 150000, extendMinU: 110,
+      phaseBMinU: 110, walkHandoffMinU: 220, minFrontierBudget: 45000,
+      log: st.log8 || (() => {}),
+    });
+  };
+  if (big) {
+    const f1 = Array.isArray(feats) ? feats : [];
+    const bestMinU = f1.length ? Math.min(...f1.map((f) => f.dfsMinU)) : Infinity;
+    const maxU = f1.length ? Math.max(...f1.map((f) => f.U)) : 0;
+    const dfsClass = f1.some((f) => f.dfsStatus !== 'exhausted' && f.dfsMinU <= 250);
+    if (dfsClass && tailCore) {
+      // Round 11 cluster C1 (descending cores, budget-starved — 11 of
+      // 21 fresh-big failures): replay the pass-1 best core and give
+      // the exact DFS the whole cap2, instead of round 10's tail
+      // re-run, which deterministically regenerated the same cores and
+      // burned ~half the budget before Phase B. Walk and late tail
+      // remain as fallbacks on any remainder.
+      const tg = solveTail(p, st, {
+        slice: cap2, frontiers: [], replayCore: tailCore,
+        coreConf: 0.49, probeWork: 12000, dfsHard: cap2, extendMinU: 110,
+        phaseBMinU: 250, walkHandoffMinU: 220, minFrontierBudget: 0,
+        log: st.log8 || (() => {}),
+      });
+      if (tg) return tg;
+      const wg = runWalk(130);
+      if (wg) return wg;
+      return lateTail([]);
+    }
+    if (dfsClass) {
+      // Round 10 DFS-class path (fallback if no core was recorded).
+      const live = f1.filter((f) => f.dfsStatus !== 'exhausted').map((f) => TAIL8.frontiers[f.k]).filter(Boolean);
+      const tg = solveTail(p, st, {
+        slice: Math.min(cap2, 280000), frontiers: live.length ? live : TAIL8.frontiers,
+        coreConf: 0.49, probeWork: 12000, dfsHard: 200000, extendMinU: 110,
+        phaseBMinU: 250, walkHandoffMinU: 220, minFrontierBudget: 100000,
+        log: st.log8 || (() => {}),
+      });
+      if (tg) return tg;
+      return runWalk(130);
+    }
+    if (maxU >= 1000) {
+      // Round 11 cluster C2 (giant residual / weak BP — 8 of 21): the
+      // pass-1 BP fixed points barely commit (residual >= 1000) or are
+      // proven poisoned. Run schedule-diverse frontiers FIRST — each a
+      // different fixed point, hence a different core. Iteration 3
+      // frontier set, from the iteration-1/2 mining evidence: BOTH
+      // perturbed-prior recipes that each converted a case the other
+      // missed (amp 0.6/130 iters -> fresh case047; amp 0.35/70 iters
+      // -> fresh case009), then the lambda-0.5 frontier (best
+      // non-perturbed cores in this class), a cols-first sweep, and
+      // lambda 0.9. The frontier gate is low (55k): at 150k the
+      // first frontier's cost (~75k on case009) silently blocked
+      // every later fixed point. walkHandoffMinU is 2600 so a high
+      // drown (case039: 2513) cannot hand off before the remaining
+      // fixed points have run; the slice and the gate bound the
+      // spend, and the walk (which has a measured conversion in
+      // this class, fresh case019) always follows on the remainder.
+      const tg = solveTail(p, st, {
+        slice: Math.min(cap2, 320000),
+        frontiers: [
+          { lambda: 0.7, bpIters: 130, salt: 977, priorAmp: 0.6 },
+          { lambda: 0.7, bpIters: 70, salt: 977, priorAmp: 0.35 },
+          { lambda: 0.5, bpIters: 130, salt: 424243 },
+          { lambda: 0.85, bpIters: 100, salt: 31337, sched: 'cols' },
+          { lambda: 0.9, bpIters: 100, salt: 5150 },
+        ],
+        coreConf: 0.49, probeWork: 12000, dfsHard: 60000, extendMinU: 110,
+        phaseBMinU: 250, walkHandoffMinU: 2600, minFrontierBudget: 55000,
+        log: st.log8 || (() => {}),
+      });
+      if (tg) return tg;
+      const wg = runWalk(130);
+      if (wg) return wg;
+      return lateTail([]);
+    }
+    if (cap2 - st.work >= 30000) {
+      const wg = solveLNS(p, st, { ...WALK10, slice: cap2 - st.work, log: st.log8 || (() => {}) });
+      if (wg) return wg;
+    }
+    // Walk-class moderate (cluster C3): round 10's path verbatim (the
+    // measured pass-2 walk conversions in this class — band case020 —
+    // ride on the exact walk-then-late-tail order and budgets).
+    return lateTail([]);
+  }
+  const tg = solveTail(p, st, {
+    slice: Math.min(cap2, 150000),
+    frontiers: [{ lambda: 0.6, bpIters: 90, salt: 0 }, { lambda: 0.7, bpIters: 130, salt: 0 }, { lambda: 0.85, bpIters: 100, salt: 7919 }],
+    coreConf: 0.49, probeWork: 12000, dfsHard: 90000, extendMinU: 110,
+    phaseBMinU: 250, walkHandoffMinU: 220, minFrontierBudget: 30000,
+    log: st.log8 || (() => {}),
+  });
+  if (tg) return tg;
+  return runWalk(90);
+}
+
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(I).sort();
 let poolLeft = CFG.pool;
+const jobs = [];
 for (let n = 0; n < ids.length; n++) {
   const id = ids[n];
   const p = parse(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
@@ -2457,6 +2656,31 @@ for (let n = 0; n < ids.length; n++) {
   let grid = null;
   try { grid = solve(p, st); } catch { grid = null; }
   poolLeft = Math.max(0, poolLeft - st.work);
+  jobs.push({ id, p, st, grid, feats: st.tailFeats || null, tailCore: st.tailCore || null });
+}
+// Round 10 Lane A: second-chance pass over the failures only (see the
+// Lane A block above for the funding invariant and routing).
+for (const job of jobs) {
+  if (job.grid) continue;
+  const cap2 = Math.max(0, Math.min(poolLeft, SECOND_CAP));
+  if (cap2 < 30000) break;
+  const p = job.p;
+  const maxK = Math.max(0, ...p.rows.map((c) => c.length), ...p.cols.map((c) => c.length));
+  const st2 = {
+    scratch: makeScratch(Math.max(p.w, p.h), maxK),
+    wscratch: makeWScratch(Math.max(p.w, p.h), maxK),
+    work: 0,
+    cap: cap2,
+    probeShare: 0,
+  };
+  let g2 = null;
+  try { g2 = solveSecond(p, st2, job.feats, job.tailCore); } catch { g2 = null; }
+  poolLeft = Math.max(0, poolLeft - st2.work);
+  if (g2) job.grid = g2;
+}
+for (const job of jobs) {
+  const { id, p, st } = job;
+  let grid = job.grid;
   if (!grid) {
     // Best effort: propagate only, unknowns written empty (valid format, keeps the gate).
     grid = new Int8Array(p.w * p.h);
